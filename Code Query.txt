@@ -1,0 +1,502 @@
+https://console.cloud.google.com/bigquery?ws=!1m4!1m3!3m2!1sis429-bda-nadinefebrianti!2sw14
+PHASE 1: DATA CURATION
+-- STEP 1: Buat table awal dengan data yang sudah difilter
+-- (Kita filter dari awal agar data yang diambil sudah berkualitas)
+
+CREATE OR REPLACE TABLE `is429-bda-nadinefebrianti.w14.lajuride_raw_data` AS
+SELECT
+    unique_key,
+    trip_start_timestamp,
+    trip_end_timestamp,
+    pickup_community_area,
+    dropoff_community_area,
+    trip_miles,
+    trip_seconds,
+    fare,
+    tips,
+    tolls,
+    extras,
+    trip_total,
+    payment_type,
+    company
+FROM
+    `bigquery-public-data.chicago_taxi_trips.taxi_trips`
+WHERE
+    -- Filter data yang valid saja
+    trip_miles > 0 
+    AND trip_seconds > 0 
+    AND fare > 0
+    AND fare < 200  -- Buang outlier harga aneh
+    AND trip_start_timestamp >= '2023-01-01'  -- Data terbaru
+    AND trip_start_timestamp < '2024-01-01'   -- 1 tahun data
+LIMIT 50000;  -- Batasi agar query cepat
+
+DATA CLEANING - Membersihkan Data
+-- Cek apakah ada data duplicate
+SELECT COUNT(*) AS total_rows
+FROM `is429-bda-nadinefebrianti.w14.lajuride_raw_data`
+UNION ALL
+SELECT COUNT(DISTINCT unique_key) AS unique_rows
+FROM `is429-bda-nadinefebrianti.w14.lajuride_raw_data`;
+
+-- Buat table bersih (remove duplicates + null values)
+CREATE OR REPLACE TABLE `is429-bda-nadinefebrianti.w14.lajuride_cleaned_data` AS
+SELECT DISTINCT
+    unique_key,
+    TIMESTAMP(trip_start_timestamp) AS trip_start_timestamp,
+    TIMESTAMP(trip_end_timestamp) AS trip_end_timestamp,
+    COALESCE(pickup_community_area, 0) AS pickup_community_area,
+    COALESCE(dropoff_community_area, 0) AS dropoff_community_area,
+    CAST(trip_miles AS FLOAT64) AS trip_miles,
+    CAST(trip_seconds AS INT64) AS trip_seconds,
+    CAST(fare AS FLOAT64) AS fare,
+    COALESCE(CAST(tips AS FLOAT64), 0.0) AS tips,
+    COALESCE(CAST(tolls AS FLOAT64), 0.0) AS tolls,
+    COALESCE(CAST(extras AS FLOAT64), 0.0) AS extras,
+    CAST(trip_total AS FLOAT64) AS trip_total,
+    COALESCE(payment_type, 'Unknown') AS payment_type,
+    COALESCE(company, 'Unknown') AS company
+FROM
+    `is429-bda-nadinefebrianti.w14.lajuride_raw_data`
+WHERE
+    -- Validasi sekali lagi
+    unique_key IS NOT NULL
+    AND trip_start_timestamp IS NOT NULL;
+
+-- Cek hasil cleaning
+SELECT
+    COUNT(*) AS total_cleaned_rows,
+    COUNT(DISTINCT unique_key) AS unique_count,
+    MIN(fare) AS min_fare,
+    MAX(fare) AS max_fare,
+    MIN(trip_miles) AS min_miles,
+    MAX(trip_miles) AS max_miles
+FROM `is429-bda-nadinefebrianti.w14.lajuride_cleaned_data`;
+
+-- Buat table dengan fitur engineering
+CREATE OR REPLACE TABLE `is429-bda-nadinefebrianti.w14.lajuride_transformed_data` AS
+SELECT
+    unique_key,
+    trip_start_timestamp,
+    trip_end_timestamp,
+    pickup_community_area,
+    dropoff_community_area,
+    trip_miles,
+    trip_seconds,
+    fare,
+    tips,
+    tolls,
+    extras,
+    trip_total,
+    payment_type,
+    company,
+    
+    -- FEATURE ENGINEERING: Fitur-fitur baru dari data yang ada
+    EXTRACT(HOUR FROM trip_start_timestamp) AS pickup_hour,
+    EXTRACT(DAYOFWEEK FROM trip_start_timestamp) AS pickup_day_of_week,
+    EXTRACT(MONTH FROM trip_start_timestamp) AS pickup_month,
+    
+    -- Feature: Average speed (miles per hour)
+    CASE 
+        WHEN trip_seconds > 0 THEN (trip_miles / trip_seconds) * 3600
+        ELSE 0 
+    END AS avg_speed_mph,
+    
+    -- Feature: Total charge rate (total per mile)
+    CASE 
+        WHEN trip_miles > 0 THEN trip_total / trip_miles
+        ELSE 0 
+    END AS charge_per_mile,
+    
+    -- Feature: Tip percentage
+    CASE 
+        WHEN fare > 0 AND tips > 0 THEN (tips / fare) * 100
+        ELSE 0 
+    END AS tip_percentage,
+    
+    -- Feature: Is peak hour (7-9 AM atau 4-6 PM)
+    CASE 
+        WHEN EXTRACT(HOUR FROM trip_start_timestamp) IN (7,8,9,16,17,18) THEN 1
+        ELSE 0 
+    END AS is_peak_hour,
+    
+    -- Feature: Is weekend (Sabtu=6, Minggu=0)
+    CASE 
+        WHEN EXTRACT(DAYOFWEEK FROM trip_start_timestamp) IN (0,6) THEN 1
+        ELSE 0 
+    END AS is_weekend,
+    
+    -- Feature: Concatenate untuk deskripsi perjalanan
+    CONCAT(
+        'Area_', pickup_community_area, 
+        '_to_', dropoff_community_area, 
+        '_', payment_type
+    ) AS trip_route_payment
+    
+FROM
+    `is429-bda-nadinefebrianti.w14.lajuride_cleaned_data`;
+
+-- Lihat preview data yang sudah ditransformasi
+SELECT 
+    unique_key,
+    trip_miles,
+    avg_speed_mph,
+    charge_per_mile,
+    tip_percentage,
+    is_peak_hour,
+    is_weekend,
+    trip_route_payment
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+LIMIT 20;
+
+DATA VALIDATION - Validasi Kualitas Data
+-- Validasi: Cek apakah ada nilai negative atau aneh
+SELECT
+    'Negative Fare Check' AS validation_type,
+    COUNT(*) AS issues_found
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+WHERE fare < 0
+
+UNION ALL
+
+SELECT
+    'Negative Tips Check',
+    COUNT(*) 
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+WHERE tips < 0
+
+UNION ALL
+
+SELECT
+    'Excessive Speed Check (>100 mph)',
+    COUNT(*) 
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+WHERE avg_speed_mph > 100
+
+UNION ALL
+
+SELECT
+    'Zero Trip Miles',
+    COUNT(*) 
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+WHERE trip_miles = 0;
+
+DATA ENRICHMENT - Memperkaya Data dengan Konteks Bisnis
+-- Cek statistik data untuk memastikan distribusi normal
+SELECT
+    'trip_miles' AS field_name,
+    MIN(trip_miles) AS min_val,
+    MAX(trip_miles) AS max_val,
+    AVG(trip_miles) AS avg_val,
+    STDDEV(trip_miles) AS stddev_val
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+
+UNION ALL
+
+SELECT
+    'fare',
+    MIN(fare),
+    MAX(fare),
+    AVG(fare),
+    STDDEV(fare)
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+
+UNION ALL
+
+SELECT
+    'trip_total',
+    MIN(trip_total),
+    MAX(trip_total),
+    AVG(trip_total),
+    STDDEV(trip_total)
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`;
+
+-- Ubah nama kolom agar lebih descriptive untuk LajuRide
+ALTER TABLE `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`
+RENAME COLUMN company TO vendor_name;
+
+-- Buat table enriched dengan kategori bisnis
+CREATE OR REPLACE TABLE `is429-bda-nadinefebrianti.w14.lajuride_enriched_data` AS
+SELECT
+    unique_key,
+    trip_start_timestamp,
+    trip_end_timestamp,
+    pickup_community_area,
+    dropoff_community_area,
+    trip_miles,
+    trip_seconds,
+    fare,
+    tips,
+    tolls,
+    extras,
+    trip_total,
+    payment_type,
+    vendor_name,
+    pickup_hour,
+    pickup_day_of_week,
+    pickup_month,
+    avg_speed_mph,
+    charge_per_mile,
+    tip_percentage,
+    is_peak_hour,
+    is_weekend,
+    trip_route_payment,
+    
+    -- ENRICHMENT: Kategori bisnis untuk analisis
+    CASE 
+        WHEN trip_miles < 2 THEN 'Short Distance'
+        WHEN trip_miles < 5 THEN 'Medium Distance'
+        WHEN trip_miles < 10 THEN 'Long Distance'
+        ELSE 'Extra Long Distance'
+    END AS distance_category,
+    
+    CASE 
+        WHEN fare < 10 THEN 'Budget'
+        WHEN fare < 20 THEN 'Standard'
+        WHEN fare < 40 THEN 'Premium'
+        ELSE 'Luxury'
+    END AS fare_category,
+    
+    CASE 
+        WHEN is_peak_hour = 1 THEN 'Peak Hours'
+        ELSE 'Off-Peak Hours'
+    END AS time_category,
+    
+    CURRENT_TIMESTAMP() AS data_processed_date
+    
+FROM `is429-bda-nadinefebrianti.w14.lajuride_transformed_data`;
+
+DATA DOCUMENTATION - Dokumentasi Schema & Metadata
+-- Lihat & dokumentasikan schema akhir
+SELECT
+    column_name,
+    data_type,
+    is_nullable
+FROM `is429-bda-nadinefebrianti.w14`.INFORMATION_SCHEMA.COLUMNS
+WHERE table_name = 'lajuride_enriched_data'
+ORDER BY ordinal_position;
+
+DATA STORAGE & OPTIMIZATION
+-- Buat table final yang dioptimalkan untuk performa
+CREATE OR REPLACE TABLE `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`
+PARTITION BY DATE(trip_start_timestamp)  
+CLUSTER BY payment_type, pickup_hour, pickup_community_area AS
+SELECT
+    unique_key,
+    trip_start_timestamp,
+    trip_end_timestamp,
+    pickup_community_area,
+    dropoff_community_area,
+    trip_miles,
+    trip_seconds,
+    fare,
+    tips,
+    trip_total,
+    payment_type,
+    vendor_name,
+    pickup_hour,
+    pickup_day_of_week,
+    is_peak_hour,
+    is_weekend,
+    avg_speed_mph,
+    charge_per_mile,
+    tip_percentage,
+    distance_category,
+    fare_category,
+    time_category,
+    data_processed_date
+FROM `is429-bda-nadinefebrianti.w14.lajuride_enriched_data`;
+
+PHASE 2: EXPLORATORY DATA ANALYSIS (EDA)
+DATA EXPLORATION - Memahami Pola Data
+-- EDA: Statistik dasar
+SELECT
+    COUNT(*) AS total_trips,
+    COUNT(DISTINCT unique_key) AS unique_trips,
+    COUNT(DISTINCT pickup_community_area) AS unique_pickup_areas,
+    COUNT(DISTINCT payment_type) AS unique_payment_types,
+    
+    MIN(fare) AS min_fare,
+    MAX(fare) AS max_fare,
+    AVG(fare) AS avg_fare,
+    STDDEV(fare) AS stddev_fare,
+    
+    MIN(trip_miles) AS min_miles,
+    MAX(trip_miles) AS max_miles,
+    AVG(trip_miles) AS avg_miles,
+    
+    MIN(tips) AS min_tips,
+    MAX(tips) AS max_tips,
+    AVG(tips) AS avg_tips,
+    
+    SUM(CASE WHEN is_weekend = 1 THEN 1 ELSE 0 END) AS weekend_trips,
+    SUM(CASE WHEN is_peak_hour = 1 THEN 1 ELSE 0 END) AS peak_hour_trips
+FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`;
+
+-- EDA: Berapa banyak trip per kategori jarak?
+SELECT
+    distance_category,
+    COUNT(*) AS trip_count,
+    AVG(fare) AS avg_fare,
+    AVG(tip_percentage) AS avg_tip_pct,
+    AVG(charge_per_mile) AS avg_charge_per_mile
+FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`
+GROUP BY distance_category
+ORDER BY trip_count DESC;
+
+-- EDA: Demand pattern per jam dan hari
+SELECT
+    pickup_hour,
+    pickup_day_of_week,
+    COUNT(*) AS trip_count,
+    AVG(fare) AS avg_fare,
+    AVG(trip_miles) AS avg_miles
+FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`
+GROUP BY pickup_hour, pickup_day_of_week
+ORDER BY trip_count DESC
+LIMIT 20;
+
+-- EDA: Preferensi pembayaran & nilai transaksi
+SELECT
+    payment_type,
+    COUNT(*) AS transaction_count,
+    AVG(fare) AS avg_fare,
+    AVG(tips) AS avg_tips,
+    AVG(tip_percentage) AS avg_tip_pct,
+    SUM(trip_total) AS total_revenue
+FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`
+GROUP BY payment_type
+ORDER BY total_revenue DESC;
+
+ CREATE MACHINE LEARNING MODEL
+-- 1. Hapus tabel lama yang mungkin error/kosong
+DROP TABLE IF EXISTS `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`;
+
+-- 2. Buat ulang tabel TANPA partisi dulu (untuk memastikan data masuk)
+CREATE TABLE `is429-bda-nadinefebrianti.w14.lajuride_final_optimized` AS
+SELECT *
+FROM `is429-bda-nadinefebrianti.w14.lajuride_enriched_data`;
+
+-- 3. Cek apakah data sudah masuk
+SELECT COUNT(*) FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`;
+
+-- 4. JIKA langkah 3 menghasilkan angka (misal 50000), BARU jalankan Model Training ini:
+CREATE OR REPLACE MODEL `is429-bda-nadinefebrianti.w14.lajuride_fare_prediction_model`
+OPTIONS(
+    model_type='linear_reg',
+    input_label_cols=['fare']
+) AS
+SELECT
+    trip_miles,
+    trip_seconds,
+    IFNULL(pickup_hour, 0) AS pickup_hour,
+    IFNULL(is_peak_hour, 0) AS is_peak_hour,
+    IFNULL(avg_speed_mph, 0) AS avg_speed_mph,
+    CASE WHEN payment_type = 'Credit Card' THEN 1 ELSE 0 END AS payment_credit,
+    fare
+FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`
+WHERE fare IS NOT NULL AND trip_miles > 0;
+
+-- MODELING ALTERNATIVE: K-Means Clustering untuk segmentasi pelanggan
+CREATE OR REPLACE MODEL `is429-bda-nadinefebrianti.w14.lajuride_customer_segmentation_model`
+OPTIONS(
+    model_type='kmeans',
+    num_clusters=4
+) AS
+SELECT
+    trip_miles,
+    fare,
+    tips,
+    charge_per_mile,
+    tip_percentage
+FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`
+WHERE fare > 0 AND trip_miles > 0;
+
+PHASE 4: MODEL EVALUATION
+-- EVALUATION: Cek akurasi model prediksi fare
+SELECT
+    *
+FROM
+    ML.EVALUATE(
+        MODEL `is429-bda-nadinefebrianti.w14.lajuride_fare_prediction_model`,
+        (
+            SELECT
+                trip_miles,
+                trip_seconds,
+                pickup_hour,
+                pickup_day_of_week,
+                pickup_month,
+                is_peak_hour,
+                is_weekend,
+                avg_speed_mph,
+                CASE WHEN payment_type = 'Credit Card' THEN 1 ELSE 0 END AS payment_credit,
+                CASE WHEN payment_type = 'Cash' THEN 1 ELSE 0 END AS payment_cash,
+                fare
+            FROM `is429-bda-nadinefebrianti.w14.lajuride_final_optimized`
+            WHERE fare IS NOT NULL AND trip_miles > 0
+        )
+    );
+
+
+-- EVALUATION: Cek centroid dari clustering model
+SELECT
+    *
+FROM
+    ML.CENTROIDS(
+        MODEL `is429-bda-nadinefebrianti.w14.lajuride_customer_segmentation_model`
+    );
+
+-- PREDICTION: Estimasi harga untuk berbagai skenario perjalanan
+
+-- Scenario 1: Short trip, morning, weekday
+-- Scenario 2: Long trip, evening, weekend
+-- Scenario 3: Medium trip, peak hour, midweek
+
+SELECT
+    predicted_fare,
+    trip_miles,
+    trip_seconds,
+    pickup_hour,
+    is_peak_hour,
+    scenario
+FROM
+    ML.PREDICT(
+        MODEL `is429-bda-nadinefebrianti.w14.lajuride_fare_prediction_model`,
+        (
+            SELECT 2.5 AS trip_miles, 600 AS trip_seconds, 8 AS pickup_hour, 
+                   0 AS pickup_day_of_week, 6 AS pickup_month, 1 AS is_peak_hour, 
+                   0 AS is_weekend, 15.0 AS avg_speed_mph, 1 AS payment_credit, 
+                   0 AS payment_cash, 'Scenario 1: Short Morning Trip' AS scenario
+            UNION ALL
+            SELECT 8.0, 1500, 18, 5, 6, 1, 1, 19.2, 1, 0, 'Scenario 2: Long Evening Weekend'
+            UNION ALL
+            SELECT 5.0, 1200, 17, 3, 6, 1, 0, 15.0, 0, 1, 'Scenario 3: Medium Peak Hour'
+        )
+    );
+
+-- PREDICTION: Tentukan segment pelanggan baru berdasarkan behavior
+SELECT
+    centroid_id,
+    trip_miles,
+    fare,
+    tips,
+    charge_per_mile,
+    tip_percentage,
+    CASE 
+        WHEN centroid_id = 1 THEN 'Budget Conscious'
+        WHEN centroid_id = 2 THEN 'Premium Users'
+        WHEN centroid_id = 3 THEN 'Regular Commuters'
+        ELSE 'Occasional Users'
+    END AS customer_segment
+FROM
+    ML.PREDICT(
+        MODEL `is429-bda-nadinefebrianti.w14.lajuride_customer_segmentation_model`,
+        (
+            SELECT 3.0 AS trip_miles, 12.0 AS fare, 1.5 AS tips, 4.0 AS charge_per_mile, 12.5 AS tip_percentage
+            UNION ALL
+            SELECT 6.0, 22.0, 5.0, 3.67, 22.7
+            UNION ALL
+            SELECT 5.0, 18.0, 0.0, 3.6, 0.0
+        )
+    );
+
